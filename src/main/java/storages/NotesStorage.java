@@ -9,23 +9,55 @@ import models.Notes;
 
 import java.lang.reflect.Type;
 import java.util.ArrayList;
-import java.util.List;
-
 import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 public class NotesStorage {
+    public static final String SELECT_CATEGORY_PLACEHOLDER = "-- Select Category --";
+
     private static final String STORAGE_KEY = "notes_db";
     private final Persistence persistence;
     private final List<Notes> notes;
+    private Runnable onSaveListener = () -> { };
 
     public NotesStorage(Persistence persistence) {
         this.persistence = persistence;
         this.notes = loadNotes();
+        if (!notes.isEmpty()) {
+            saveNotes();
+        }
     }
 
     public List<Notes> getNotes() {
         return Collections.unmodifiableList(notes);
+    }
+
+    public void setOnSaveListener(Runnable onSaveListener) {
+        this.onSaveListener = onSaveListener == null ? () -> { } : onSaveListener;
+    }
+
+    public void markUsed(String noteId) {
+        for (int i = 0; i < notes.size(); i++) {
+            Notes note = notes.get(i);
+            if (note.id().equals(noteId)) {
+                notes.set(i, note.markUsed());
+                saveNotes();
+                return;
+            }
+        }
+    }
+
+    public void setPinned(String noteId, boolean pinned) {
+        for (int i = 0; i < notes.size(); i++) {
+            Notes note = notes.get(i);
+            if (note.id().equals(noteId)) {
+                notes.set(i, note.withPinned(pinned));
+                saveNotes();
+                return;
+            }
+        }
     }
 
     public List<Notes> getNotesByCategory(String category) {
@@ -40,13 +72,37 @@ public class NotesStorage {
                 .collect(Collectors.toList());
     }
 
+    public boolean hasNoteText(String noteText, int ignoredIndex) {
+        for (int i = 0; i < notes.size(); i++) {
+            if (i != ignoredIndex && notes.get(i).notes().equals(noteText)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void addNote(Notes note) {
-        if (!notes.contains(note) && !note.notes().isEmpty()) {
-            if(note.category().category().equals("-- Select Category --")){
-                note = new Notes(note.notes(), new Category(""));
+        if (note == null || notes.contains(note) || note.notes().isEmpty()) {
+            return;
+        }
+
+        notes.add(normalizePlaceholderCategory(ensureUniqueId(note)));
+        saveNotes();
+    }
+
+    public void addNotes(List<Notes> newNotes) {
+        boolean changed = false;
+
+        for (Notes note : newNotes) {
+            if (note == null || note.notes().isEmpty() || notes.contains(note)) {
+                continue;
             }
 
-            notes.add(note);
+            notes.add(normalizePlaceholderCategory(ensureUniqueId(note)));
+            changed = true;
+        }
+
+        if (changed) {
             saveNotes();
         }
     }
@@ -59,14 +115,42 @@ public class NotesStorage {
     }
 
     public void updateNote(int index, Notes newNote) {
-        if(newNote.category().category().equals("-- Select Category --")){
-            newNote = new Notes(newNote.notes(), new Category(""));
+        if (index < 0 || index >= notes.size() || newNote == null || newNote.notes().isEmpty()) {
+            return;
         }
 
-        if (index >= 0 && index < notes.size()  && !newNote.notes().isEmpty()) {
-            notes.set(index, newNote);
-            saveNotes();
+        Notes normalizedNote = normalizePlaceholderCategory(newNote);
+        Notes existingNote = notes.get(index);
+        Notes updatedNote = new Notes(
+                existingNote.id(),
+                normalizedNote.notes(),
+                normalizedNote.category(),
+                existingNote.createdAt(),
+                System.currentTimeMillis(),
+                existingNote.lastUsedAt(),
+                existingNote.useCount(),
+                existingNote.pinned()
+        );
+
+        notes.set(index, updatedNote);
+        saveNotes();
+    }
+
+    private Notes ensureUniqueId(Notes note) {
+        boolean idExists = notes.stream().anyMatch(existing -> existing.id().equals(note.id()));
+        if (!idExists) {
+            return note;
         }
+        return new Notes(null, note.notes(), note.category(), note.createdAt(), note.updatedAt(),
+                note.lastUsedAt(), note.useCount(), note.pinned());
+    }
+
+    private Notes normalizePlaceholderCategory(Notes note) {
+        if (note.category().category().equals(SELECT_CATEGORY_PLACEHOLDER)) {
+            return new Notes(note.id(), note.notes(), new Category(""), note.createdAt(), note.updatedAt(),
+                    note.lastUsedAt(), note.useCount(), note.pinned());
+        }
+        return note;
     }
 
     private void saveNotes() {
@@ -74,6 +158,7 @@ public class NotesStorage {
         String json = gson.toJson(notes);
 
         persistence.preferences().setString(STORAGE_KEY, json);
+        onSaveListener.run();
     }
 
     private List<Notes> loadNotes() {
@@ -86,7 +171,12 @@ public class NotesStorage {
         Gson gson = new Gson();
         Type categoryListType = new TypeToken<List<Notes>>() {}.getType();
         try {
-            return gson.fromJson(savedData, categoryListType);
+            List<Notes> loadedNotes = gson.fromJson(savedData, categoryListType);
+            if (loadedNotes == null) {
+                return new ArrayList<>();
+            }
+            loadedNotes.removeIf(Objects::isNull);
+            return new ArrayList<>(loadedNotes);
         } catch (JsonSyntaxException e) {
             return new ArrayList<>();
         }
@@ -98,8 +188,7 @@ public class NotesStorage {
         for (int i = 0; i < notes.size(); i++) {
             Notes note = notes.get(i);
             if (note.category().category().equals(oldCategory)) {
-                Notes updatedNote = new Notes(note.notes(), new Category(newCategory));
-                notes.set(i, updatedNote);
+                notes.set(i, note.withContent(note.notes(), new Category(newCategory)));
                 changed = true;
             }
         }

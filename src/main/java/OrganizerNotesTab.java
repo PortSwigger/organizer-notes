@@ -1,58 +1,102 @@
 
 import burp.api.montoya.logging.Logging;
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
 import models.Category;
+import models.ExtensionSettings;
 import models.Notes;
+import services.HotKeyText;
+import services.NotesJsonService;
+import services.SafeTextCellRenderer;
+import services.TimestampCellRenderer;
 import storages.CategoryStorage;
 import storages.NotesStorage;
+import storages.SettingsStorage;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.io.File;
-import java.io.FileWriter;
-import java.io.IOException;
-import java.lang.reflect.Type;
-import java.net.URLDecoder;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 import javax.swing.table.DefaultTableModel;
 import javax.swing.table.TableColumn;
+import javax.swing.table.TableRowSorter;
 
 public class OrganizerNotesTab {
     private final Logging logging;
+    private final Frame parentFrame;
     private final JPanel panel;
     private final DefaultTableModel tableModel;
     private final JTable notesTable;
+    private final JTextField searchField;
+    private final JLabel hotkeyHintLabel;
+    private final TableRowSorter<DefaultTableModel> tableSorter;
     private final NotesStorage notesStorage;
     private final CategoryStorage categoryStorage;
+    private final SettingsStorage settingsStorage;
+    private final NotesJsonService notesJsonService;
+    private final List<SwingWorker<?, ?>> activeWorkers;
 
-    public OrganizerNotesTab(Logging logging, NotesStorage notesStorage, CategoryStorage categoryStorage) {
+    public OrganizerNotesTab(Logging logging, Frame parentFrame, NotesStorage notesStorage,
+                             CategoryStorage categoryStorage, SettingsStorage settingsStorage) {
         this.logging = logging;
+        this.parentFrame = parentFrame;
 
         this.notesStorage = notesStorage;
         this.categoryStorage = categoryStorage;
+        this.settingsStorage = settingsStorage;
+        this.notesJsonService = new NotesJsonService();
+        this.activeWorkers = new CopyOnWriteArrayList<>();
 
         panel = new JPanel(new BorderLayout());
 
-        tableModel = new DefaultTableModel(new Object[]{"No.", "Notes", "Category"}, 0);
+        tableModel = new DefaultTableModel(new Object[]{"No.", "Notes", "Category", "Updated"}, 0);
         notesTable = new JTable(tableModel) {
             public boolean isCellEditable(int row, int column) {
                 return false;
             }
         };
+        notesTable.setDefaultRenderer(Object.class, new SafeTextCellRenderer());
+        notesTable.getColumnModel().getColumn(3).setCellRenderer(new TimestampCellRenderer());
+        tableSorter = new TableRowSorter<>(tableModel);
+        notesTable.setRowSorter(tableSorter);
 
         TableColumn column = notesTable.getColumnModel().getColumn(0);
         column.setPreferredWidth(50);
         column.setMaxWidth(50);
         column.setMinWidth(50);
+
+        TableColumn updatedColumn = notesTable.getColumnModel().getColumn(3);
+        updatedColumn.setPreferredWidth(130);
+        updatedColumn.setMaxWidth(160);
+
+        searchField = new JTextField();
+        searchField.setToolTipText("Filter by note text or category");
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                applyFilter();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                applyFilter();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                applyFilter();
+            }
+        });
 
         refreshNotesTable();
 
@@ -60,23 +104,23 @@ public class OrganizerNotesTab {
         buttonPanel.setLayout(new BoxLayout(buttonPanel, BoxLayout.Y_AXIS));
         buttonPanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        JButton manageCategoryButton = new JButton("Manage Category");
-        manageCategoryButton.addActionListener(e -> new CategoryManagerDialog( panel, this, categoryStorage, notesStorage));
+        JButton manageCategoryButton = new JButton("Manage Categories");
+        manageCategoryButton.addActionListener(e -> new CategoryManagerDialog(parentFrame, this, categoryStorage, notesStorage));
 
 
-        JButton addButton = new JButton("Add Notes");
+        JButton addButton = new JButton("Add Note");
         addButton.addActionListener(this::addNotes);
 
-        JButton editButton = new JButton("Edit Notes");
+        JButton editButton = new JButton("Edit Note");
         editButton.addActionListener(this::editNotes);
 
         JButton deleteButton = new JButton("Delete Notes");
         deleteButton.addActionListener(this::deleteNotes);
 
-        JButton importButton = new JButton("Import as JSON");
+        JButton importButton = new JButton("Import JSON");
         importButton.addActionListener(this::importNotes);
 
-        JButton exportButton = new JButton("Export as JSON");
+        JButton exportButton = new JButton("Export JSON");
         exportButton.addActionListener(this::exportNotes);
 
         buttonPanel.add(Box.createVerticalStrut(20));
@@ -112,10 +156,24 @@ public class OrganizerNotesTab {
         gbc.anchor = GridBagConstraints.SOUTHWEST;
         mainPanel.add(leftPanel, gbc);
 
+        hotkeyHintLabel = new JLabel();
+        hotkeyHintLabel.setBorder(BorderFactory.createEmptyBorder(4, 0, 0, 0));
+        updateHotkeyHint(settingsStorage.getSettings().hotkey());
+
+        JPanel searchPanel = new JPanel(new BorderLayout(5, 0));
+        searchPanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 0, 10));
+        searchPanel.add(new JLabel("Search:"), BorderLayout.WEST);
+        searchPanel.add(searchField, BorderLayout.CENTER);
+        searchPanel.add(hotkeyHintLabel, BorderLayout.SOUTH);
+
+        JPanel tablePanel = new JPanel(new BorderLayout());
+        tablePanel.add(searchPanel, BorderLayout.NORTH);
+        tablePanel.add(new JScrollPane(notesTable), BorderLayout.CENTER);
+
         gbc.gridx = 1;
         gbc.weightx = 0.8;
         gbc.fill = GridBagConstraints.BOTH;
-        mainPanel.add(new JScrollPane(notesTable), gbc);
+        mainPanel.add(tablePanel, gbc);
 
         panel.add(mainPanel, BorderLayout.CENTER);
     }
@@ -124,19 +182,67 @@ public class OrganizerNotesTab {
         return panel;
     }
 
+    public void applySettings(ExtensionSettings settings) {
+        updateHotkeyHint(settings.hotkey());
+    }
+
+    private void updateHotkeyHint(String hotKey) {
+        String display = HotKeyText.display(hotKey);
+        hotkeyHintLabel.setText("Hotkey: " + display + " opens the note picker in the HTTP message editor.");
+        hotkeyHintLabel.setToolTipText((HotKeyText.isMac() ? "Option is the Alt key on macOS. " : "")
+                + "Select a request in Repeater or the Proxy message editor, press "
+                + display + ", then choose a note to send to Organizer.");
+    }
+
+    public void cancelActiveWorkers() {
+        for (SwingWorker<?, ?> worker : activeWorkers) {
+            worker.cancel(true);
+        }
+        activeWorkers.clear();
+    }
+
+    private void startWorker(SwingWorker<?, ?> worker) {
+        activeWorkers.add(worker);
+        worker.execute();
+    }
+
+    private void applyFilter() {
+        String query = searchField.getText().trim();
+        if (query.isEmpty()) {
+            tableSorter.setRowFilter(null);
+            return;
+        }
+
+        String pattern = "(?i)" + Pattern.quote(query);
+        tableSorter.setRowFilter(RowFilter.orFilter(List.of(
+                RowFilter.regexFilter(pattern, 1),
+                RowFilter.regexFilter(pattern, 2)
+        )));
+    }
+
 
     private void deleteNotes(ActionEvent e) {
         int[] selectedRows = notesTable.getSelectedRows();
         if (selectedRows.length > 0) {
-            int confirm = JOptionPane.showConfirmDialog(panel, "Delete " + selectedRows.length + " selected notes?", "Confirm", JOptionPane.YES_NO_OPTION);
-            if (confirm == JOptionPane.YES_OPTION) {
-                for (int i = selectedRows.length - 1; i >= 0; i--) {
-                    notesStorage.deleteNote(selectedRows[i]);
+            String deleteMessage = "Delete " + selectedRows.length
+                    + (selectedRows.length == 1 ? " selected note?" : " selected notes?");
+            boolean confirmed = !settingsStorage.getSettings().confirmDelete()
+                    || JOptionPane.showConfirmDialog(parentFrame, deleteMessage, "Confirm",
+                    JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION;
+
+            if (confirmed) {
+                int[] modelRows = Arrays.stream(selectedRows)
+                        .map(notesTable::convertRowIndexToModel)
+                        .sorted()
+                        .toArray();
+
+                for (int i = modelRows.length - 1; i >= 0; i--) {
+                    notesStorage.deleteNote(modelRows[i]);
                 }
                 refreshNotesTable();
             }
         } else {
-            JOptionPane.showMessageDialog(panel, "Please select notes to delete!", "Warning", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(parentFrame, "Select at least one note to delete.", "Warning", JOptionPane.WARNING_MESSAGE);
         }
     }
 
@@ -144,9 +250,14 @@ public class OrganizerNotesTab {
     private void addNotes(ActionEvent e) {
         List<Category> categories = categoryStorage.getCategories();
         JComboBox<String> categoryComboBox = new JComboBox<>();
-        categoryComboBox.addItem("-- Select Category --");
+        categoryComboBox.addItem(NotesStorage.SELECT_CATEGORY_PLACEHOLDER);
         for (Category cat : categories) {
             categoryComboBox.addItem(cat.category());
+        }
+
+        String defaultCategory = settingsStorage.getSettings().defaultCategory();
+        if (!defaultCategory.isEmpty()) {
+            categoryComboBox.setSelectedItem(defaultCategory);
         }
 
         JTextArea textArea = new JTextArea(7, 50);
@@ -159,7 +270,7 @@ public class OrganizerNotesTab {
         categoryLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         categoryComboBox.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-        JLabel notesLabel = new JLabel("Notes:");
+        JLabel notesLabel = new JLabel("Note:");
         notesLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         scrollPane.setAlignmentX(Component.LEFT_ALIGNMENT);
 
@@ -170,16 +281,21 @@ public class OrganizerNotesTab {
         inputPanel.add(notesLabel);
         inputPanel.add(scrollPane);
 
-        int result = JOptionPane.showConfirmDialog(panel, inputPanel, "Enter new notes",
+        int result = JOptionPane.showConfirmDialog(parentFrame, inputPanel, "Add Note",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
 
         String note = textArea.getText().trim();
         String selectedCategory = (String) categoryComboBox.getSelectedItem();
 
-        if (result == JOptionPane.OK_OPTION && !note.isEmpty()) {
+        if (result == JOptionPane.OK_OPTION) {
+            if (note.isEmpty()) {
+                JOptionPane.showMessageDialog(parentFrame, "Note cannot be empty.", "Error", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+
             Notes newNote = new Notes(note, new Category(selectedCategory));
             if (notesStorage.getNotes().contains(newNote)) {
-                JOptionPane.showMessageDialog(null, "Notes already exists", "Error", JOptionPane.ERROR_MESSAGE);
+                JOptionPane.showMessageDialog(parentFrame, "Note already exists.", "Error", JOptionPane.ERROR_MESSAGE);
             } else {
                 notesStorage.addNote(newNote);
                 refreshNotesTable();
@@ -190,7 +306,7 @@ public class OrganizerNotesTab {
     private void editNotes(ActionEvent e) {
         int[] selectedRows = notesTable.getSelectedRows();
         if (selectedRows.length > 1) {
-            JOptionPane.showMessageDialog(panel,
+            JOptionPane.showMessageDialog(parentFrame,
                     "You can only edit one note at a time!",
                     "Warning",
                     JOptionPane.WARNING_MESSAGE);
@@ -199,11 +315,12 @@ public class OrganizerNotesTab {
 
         int selectedRow = notesTable.getSelectedRow();
         if (selectedRow == -1) {
-            JOptionPane.showMessageDialog(panel, "Please select a notes to edit!", "Warning", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(parentFrame, "Select a note to edit.", "Warning", JOptionPane.WARNING_MESSAGE);
             return;
         }
 
-        Notes oldNote = notesStorage.getNotes().get(selectedRow);
+        int modelRow = notesTable.convertRowIndexToModel(selectedRow);
+        Notes oldNote = notesStorage.getNotes().get(modelRow);
 
         JTextArea textArea = new JTextArea(6, 50);
         textArea.setText(oldNote.notes());
@@ -211,7 +328,7 @@ public class OrganizerNotesTab {
 
         List<Category> categories = categoryStorage.getCategories();
         JComboBox<String> categoryComboBox = new JComboBox<>();
-        categoryComboBox.addItem("-- Select Category --");
+        categoryComboBox.addItem(NotesStorage.SELECT_CATEGORY_PLACEHOLDER);
         for (Category cat : categories) {
             categoryComboBox.addItem(cat.category());
         }
@@ -224,7 +341,7 @@ public class OrganizerNotesTab {
         categoryLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         categoryComboBox.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-        JLabel notesLabel = new JLabel("Notes:");
+        JLabel notesLabel = new JLabel("Note:");
         notesLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         scrollPane.setAlignmentX(Component.LEFT_ALIGNMENT);
 
@@ -235,18 +352,23 @@ public class OrganizerNotesTab {
         inputPanel.add(notesLabel);
         inputPanel.add(scrollPane);
 
-        int result = JOptionPane.showConfirmDialog(panel, inputPanel, "Edit note",
+        int result = JOptionPane.showConfirmDialog(parentFrame, inputPanel, "Edit Note",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
 
         String newContent = textArea.getText().trim();
         String newCategory = (String) categoryComboBox.getSelectedItem();
 
         if (result == JOptionPane.OK_OPTION && !newContent.isEmpty()) {
-            Notes updatedNote = new Notes(newContent, new Category(newCategory));
-            notesStorage.updateNote(selectedRow, updatedNote);
+            if (notesStorage.hasNoteText(newContent, modelRow)) {
+                JOptionPane.showMessageDialog(parentFrame, "Note already exists.", "Error", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+
+            Notes updatedNote = oldNote.withContent(newContent, new Category(newCategory));
+            notesStorage.updateNote(modelRow, updatedNote);
             refreshNotesTable();
         } else if (result == JOptionPane.OK_OPTION) {
-            JOptionPane.showMessageDialog(panel, "Notes cannot be empty!", "Error", JOptionPane.ERROR_MESSAGE);
+            JOptionPane.showMessageDialog(parentFrame, "Note cannot be empty.", "Error", JOptionPane.ERROR_MESSAGE);
         }
     }
 
@@ -254,74 +376,115 @@ public class OrganizerNotesTab {
         tableModel.setRowCount(0);
         List<Notes> notes = notesStorage.getNotes();
         for (int i = 0; i < notes.size(); i++) {
-            tableModel.addRow(new Object[]{i + 1, notes.get(i).notes(), notes.get(i).category()});
+            Notes note = notes.get(i);
+            tableModel.addRow(new Object[]{i + 1, note.notes(), note.category().category(), note.updatedAt()});
         }
     }
 
 
     private void exportNotes(ActionEvent e) {
-        JFileChooser fileChooser = new JFileChooser();
-        int returnValue = fileChooser.showSaveDialog(null);
-        if (returnValue == JFileChooser.APPROVE_OPTION) {
-            File file = fileChooser.getSelectedFile();
-
-            if (!file.getName().toLowerCase().endsWith(".json")) {
-                file = new File(file.getAbsolutePath() + ".json");
-            }
-
-            try (FileWriter writer = new FileWriter(file, StandardCharsets.UTF_8)) {
-                List<Notes> notestList = notesStorage.getNotes();
-
-                if (notestList == null || notestList.isEmpty()) {
-                    JOptionPane.showMessageDialog(null, "No notes to export!", "Warning", JOptionPane.WARNING_MESSAGE);
-                    return;
-                }
-
-                Gson gson = new Gson();
-                String json = gson.toJson(notestList);
-                writer.write(json);
-
-                JOptionPane.showMessageDialog(null, "Notes exported successfully to: " + file.getAbsolutePath());
-            } catch (IOException ex) {
-                JOptionPane.showMessageDialog(null, "Error exporting notes: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
-            }
+        List<Notes> notes = List.copyOf(notesStorage.getNotes());
+        if (notes.isEmpty()) {
+            JOptionPane.showMessageDialog(parentFrame, "There are no notes to export.", "Warning", JOptionPane.WARNING_MESSAGE);
+            return;
         }
+
+        JFileChooser fileChooser = new JFileChooser();
+        fileChooser.setFileFilter(new FileNameExtensionFilter("JSON files", "json"));
+        int returnValue = fileChooser.showSaveDialog(parentFrame);
+        if (returnValue != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
+        File selectedFile = fileChooser.getSelectedFile();
+        File file = selectedFile.getName().toLowerCase().endsWith(".json")
+                ? selectedFile
+                : new File(selectedFile.getAbsolutePath() + ".json");
+
+        SwingWorker<Void, Void> worker = new SwingWorker<>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                String json = notesJsonService.toJson(notes);
+                Files.writeString(file.toPath(), json, StandardCharsets.UTF_8);
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                activeWorkers.remove(this);
+                try {
+                    get();
+                    JOptionPane.showMessageDialog(parentFrame, "Notes exported to: " + file.getAbsolutePath());
+                } catch (CancellationException ex) {
+                    logging.logToError("Notes export cancelled", ex);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    logging.logToError("Notes export interrupted", ex);
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause();
+                    logging.logToError("Failed to export notes", cause);
+                    JOptionPane.showMessageDialog(parentFrame,
+                            "Error exporting notes: " + describe(cause),
+                            "Error",
+                            JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        };
+        startWorker(worker);
     }
 
     private void importNotes(ActionEvent e) {
         JFileChooser fileChooser = new JFileChooser();
-        int returnValue = fileChooser.showOpenDialog(null);
+        fileChooser.setFileFilter(new FileNameExtensionFilter("JSON files", "json"));
+        int returnValue = fileChooser.showOpenDialog(parentFrame);
 
-        if (returnValue == JFileChooser.APPROVE_OPTION) {
-            File file = fileChooser.getSelectedFile();
-            try {
-                String content = Files.readString(file.toPath(), StandardCharsets.UTF_8).trim();
-
-                if (content.isEmpty()) {
-                    JOptionPane.showMessageDialog(null, "File is empty", "Warning", JOptionPane.WARNING_MESSAGE);
-                    return;
-                }
-
-                Gson gson = new Gson();
-                Type listType = new TypeToken<List<Notes>>() {}.getType();
-                List<Notes> importedNotes = gson.fromJson(content, listType);
-
-                for (Notes newNotes : importedNotes) {
-                    if (!notesStorage.getNotes().contains(newNotes)) {
-                        notesStorage.addNote(newNotes);
-                    }
-
-                    if (!categoryStorage.getCategories().contains(newNotes.category())) {
-                        categoryStorage.addCategory(newNotes.category());
-                    }
-                }
-
-                refreshNotesTable();
-                JOptionPane.showMessageDialog(null, "Notes imported successfully");
-            } catch (IOException ex) {
-                JOptionPane.showMessageDialog(null, "Error importing notes: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
-            }
+        if (returnValue != JFileChooser.APPROVE_OPTION) {
+            return;
         }
+
+        File file = fileChooser.getSelectedFile();
+
+        SwingWorker<List<Notes>, Void> worker = new SwingWorker<>() {
+            @Override
+            protected List<Notes> doInBackground() throws Exception {
+                String content = Files.readString(file.toPath(), StandardCharsets.UTF_8).trim();
+                return notesJsonService.fromJson(content);
+            }
+
+            @Override
+            protected void done() {
+                activeWorkers.remove(this);
+                try {
+                    List<Notes> importedNotes = get();
+                    notesStorage.addNotes(importedNotes);
+                    categoryStorage.addCategories(importedNotes.stream()
+                            .map(Notes::category)
+                            .filter(category -> !category.category().equals(NotesStorage.SELECT_CATEGORY_PLACEHOLDER))
+                            .toList());
+
+                    refreshNotesTable();
+                    JOptionPane.showMessageDialog(parentFrame, "Notes imported successfully.");
+                } catch (CancellationException ex) {
+                    logging.logToError("Notes import cancelled", ex);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    logging.logToError("Notes import interrupted", ex);
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause();
+                    logging.logToError("Failed to import notes", cause);
+                    JOptionPane.showMessageDialog(parentFrame,
+                            "Error importing notes: " + describe(cause),
+                            "Error",
+                            JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        };
+        startWorker(worker);
+    }
+
+    private String describe(Throwable cause) {
+        String message = cause.getMessage();
+        return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
     }
 
 }
