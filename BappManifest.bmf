@@ -2,12 +2,12 @@ Uuid: bb614d01ab55447d88647bbc8ec09b51
 ExtensionType: 1
 Name: Organizer Notes
 RepoName: organizer-notes
-ScreenVersion: 0.0.4
-SerialVersion: 5
+ScreenVersion: 1.0.0
+SerialVersion: 6
 MinPlatformVersion: 23
 ProOnly: False
 Author: Luqman Hakim Y
 ShortDescription: Automatically attach notes to HTTP requests saved in Organizer, simplifying note-taking during pentesting.
-EntryPoint: organizer-notes-0.0.4-jar-with-dependencies.jar
+EntryPoint: organizer-notes-1.0.0-jar-with-dependencies.jar
 BuildCommand: mvn clean package
 SupportedProducts: Pro, Community
